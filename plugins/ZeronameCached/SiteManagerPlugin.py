@@ -51,8 +51,9 @@ class SiteManagerPlugin(object):
 
     def cache_need_update(self):
         self.load_cache()
+
         if not self.zero_cache["use_cache"]:
-           return False
+           return True
 
         last_updated = self.zero_cache["last_updated"]
         update_interval = self.zero_cache["update_interval"]
@@ -63,17 +64,14 @@ class SiteManagerPlugin(object):
            return True
 
         last_updated = last_updated + update_interval
-        if time.time() <= last_updated:
+        if time.time() >= last_updated:
            return True
+           
+        return False
            
     def get_item_from_zero_cache(self, item):
         self.update_cache()
-        if not self.zero_cache["use_cache"]:
-           return None
-
-        domains = self.zero_cache["domains"]
-        return domains.get(item)
-                   
+        return self.zero_cache["domains"].get(item)
            
     def __init__(self, *args, **kwargs):
         super(SiteManagerPlugin, self).__init__(*args, **kwargs)
@@ -171,25 +169,16 @@ class SiteManagerPlugin(object):
         log.debug("ZeroNameCached: call resolveBitDomainCached")
         domain = domain.lower()
         log.debug("ZeroNameCachedPlugin domain: " + domain)
-        item = self.get_item_from_zero_cache(domain)
-        if not item == None:
-           log.debug("ZeroNameCachedPlugin get cached domain: " + domain)
-           return item
+        return self.get_item_from_zero_cache(domain)
 
-        zero_names_len = len(self.zero_names)
-        log.debug("ZeroNameCachedPlugin zero_names_len: " + str(zero_names_len))
-        for i in range(0, zero_names_len):
-            self.loadZeroName(i)
-            zno = self.zero_names[i]
-            if not zno.loaded:
-               log.debug("ZeroNameCachedPlugin domain: zno.loaded " + str(zno.loaded))
-               continue
-            
-            if not domain in zno.db_domains.keys():
-               log.debug("ZeroNameCachedPlugin domain: resolved domain::::::::::::: " + domain)
-               continue
-            
-            return zno.db_domains.get(domain)
+    # Turn domain into address
+    # Use the cached funtion in order to have a entry point before the ZeroName plugin is called
+    def resolveDomainCached(self, domain):
+        log.debug("ZeroNameCached: call resolveDomainCached")
+        resolve_domain = self.resolveBitDomainCached(domain)
+        
+        if resolve_domain:
+           return resolve_domain
         
         # fallback for old ZeroNet versions
         if not self.hasattr_resolveDomainCached:
@@ -199,18 +188,22 @@ class SiteManagerPlugin(object):
         log.debug("ZeroNameCached: fallback to original resolveDomainCached")
         return super(SiteManagerPlugin, self).resolveDomainCached(domain)
 
-    # Turn domain into address
-    # Use the cached funtion in order to have a entry point before the ZeroName plugin is called
-    def resolveDomainCached(self, domain):
-        log.debug("ZeroNameCached: call resolveDomainCached")
-
-        return self.resolveBitDomainCached(domain)
-
     # Return: True if the address is domain
     # Use the cached funtion in order to have a entry point before the ZeroName plugin is called
     def isDomainCached(self, domain):
         log.debug("ZeroNameCached: call isDomainCached")
-        return self.isBitDomainCached(domain) or super(SiteManagerPlugin, self).isDomain(domain)
+        resolve_domain = self.isBitDomainCached(domain)
+
+        if resolve_domain:
+           return resolve_domain
+
+        # fallback for old ZeroNet versions
+        if not self.hasattr_isDomainCached:
+           log.debug("ZeroNameCached: call fallback isDomain")
+           return super(SiteManagerPlugin, self).isDomain(domain)
+        
+        log.debug("ZeroNameCached: fallback to original isDomainCached")
+        return super(SiteManagerPlugin, self).isDomainCached(domain)
 
 @PluginManager.registerTo("ConfigPlugin")
 class ConfigPlugin(object):
