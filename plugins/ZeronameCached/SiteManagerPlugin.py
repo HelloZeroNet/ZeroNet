@@ -11,6 +11,9 @@ allow_reload = False  # No reload supported
 
 log = logging.getLogger("ZeronameCachedPlugin")
 
+import gevent
+
+from gevent import Greenlet
 
 @PluginManager.registerTo("SiteManager")
 class SiteManagerPlugin(object):
@@ -25,7 +28,8 @@ class SiteManagerPlugin(object):
               "update_interval": 180,
               "last_updated": 0,
               "update_time": 0,
-              "use_cache": True
+              "use_cache": True,
+              "update_resolvers": True
            }
            with open(self.cache_file_path, 'w') as f: 
                 json.dump(zero_cache, f, indent=2, sort_keys=True)
@@ -41,13 +45,28 @@ class SiteManagerPlugin(object):
         zero_names_len = len(self.zero_names)
         for i in range(0, zero_names_len):
             self.loadZeroName(i)
-            self.zero_cache["domains"].update(self.zero_names[i].db_domains)
+            self.update_cache_resolver(i)
+
+        self.update_cache_file()
+
+    def update_cache_resolver(self, i):
+        self.load_cache()
+        
+        self.zero_cache["domains"].update(self.zero_names[i].db_domains)
             
+        domains = self.filter_domains(self.zero_cache["domains"])
+        self.zero_cache["domains"] = domains
         updated = time.time()
         self.zero_cache["last_updated"] = updated
         self.zero_cache["update_time"] = updated + self.zero_cache["update_interval"]   
-        with open(self.cache_file_path, 'w') as f: 
-             json.dump(self.zero_cache, f, indent=2, sort_keys=True)        
+
+    def update_cache_file(self):
+        try:
+            self.load_cache()
+            with open(self.cache_file_path, 'w') as f:        
+                 json.dump(self.zero_cache, f, indent=2, sort_keys=True)        
+        except:
+            pass
 
     def cache_need_update(self):
         self.load_cache()
@@ -72,15 +91,23 @@ class SiteManagerPlugin(object):
     def get_item_from_zero_cache(self, item):
         self.update_cache()
         return self.zero_cache["domains"].get(item)
+        
+    def filter_domains(self, my_dict):
+        result = filter(lambda x: self.dcr.match(x[0]) and self.acr.match(x[1]) and  (x[0], x[1]) or False, my_dict.items())
+        result = dict(result)
+        return my_dict
            
     def __init__(self, *args, **kwargs):
         super(SiteManagerPlugin, self).__init__(*args, **kwargs)
-        self.zero_names = [] 
+        self.zero_names = []
+        self.count = 0
+        self.dcr = re.compile(r"(.*?)([A-Za-z0-9_-]+\.bit)$")
+        self.acr = re.compile("^[A-Za-z0-9]{26,35}$")
         self.load_cache()  
         # fallback for old ZeroNet versions
         self.hasattr_isDomainCached = hasattr(super(SiteManagerPlugin, self), "isDomainCached")
         self.hasattr_resolveDomainCached = hasattr(super(SiteManagerPlugin, self), "resolveDomainCached")
-       
+        
         if not self.hasattr_isDomainCached:
            def _isDomain(domain):
                log.debug("ZeroNameCached: call isDomain")
@@ -95,73 +122,118 @@ class SiteManagerPlugin(object):
                 
            self.resolveDomain = _resolveDomain
 
+    # Return: Site object or None if not found
+    def fast_get(self, address):
+        return self.sites.get(address) or self.sites.get(address.lower())
+
+    # Return or create site and start download site files
+    def fast_need(self, address, all_file=True, settings=None):
+        from Site import Site
+        site = self.fast_get(address)
+        if not site:  # Site not exist yet
+            self.sites_changed = int(time.time())
+            if not self.acr.match(address):
+               return False  # Not address: %s % address
+            self.log.debug("Added new site: %s" % address)
+            config.loadTrackersFile()
+            site = Site(address, settings=settings)
+            self.sites[address] = site
+            if not site.settings["serving"]:  # Maybe it was deleted before
+                site.settings["serving"] = True
+            site.saveSettings()
+            if all_file:  # Also download user files on first sync
+               site.download(check_size=True, blind_includes=True)
+
+        return site
+        
     def load(self, *args, **kwargs):
         super(SiteManagerPlugin, self).load(*args, **kwargs)
+        # gevent.joinall()  make sure that self.loaded == True in order to prevent a self.need/get loop >-< collect the greenlets here
+        #def waitForLoaded():
+        #    while not self.loaded:
+        #          continue
+         #   
+        #self.is_loaded = Greenlet(waitForLoaded)
         self.load_cache()
-           
+        self.count = self.count + 1
+        log.debug("ZeroNameCachedPlugin bit_resolver count: " + str(self.count))
         if not self.zero_names:
            self.zero_names = []
            def get_zero_name_obj():
                zero_name_obj = {
                     "site_zeroname": None,
-                    "site_zeroname_modified": None,
-                    "db_domains": None,
-                    "db_domains_modified": None,
+                    "site_zeroname_modified": 0,
+                    "db_domains": {},
+                    "db_domains_modified": 0,
                     "bit_resolver": None,
-                    "loaded": None
+                    "loaded": False
                }
                class ZeroNameObj(object):
                      def __init__(self, *args, **kwargs):
                          self.__dict__.update(zero_name_obj)
                return ZeroNameObj
                
-           self.create_zno = get_zero_name_obj()     
-                
+           self.create_zno = get_zero_name_obj()
+
+        #self.is_loaded.start()           
+        #self.is_loaded.join() # workaround for the security hole self.need/get shit
         for bit_resolver in config.bit_resolvers:
             zno = self.create_zno()
             log.debug("ZeroNameCachedPlugin bit_resolver: " + bit_resolver)
             zno.bit_resolver = bit_resolver
-            if not self.get(bit_resolver):
-               zno.site_zeroname = self.need(bit_resolver)  # Need ZeroName site
-              
+            zno.site_zeroname = Greenlet(self.fast_need, bit_resolver)
+            zno.site_zeroname.start()
             self.zero_names.append(zno)
-        self.update_cache()        
-        
+        self.update_cache()
+             
     #Return: see resolveBitDomain from the ZeroName Plugin
     def loadZeroName(self, i):
-        zno = self.zero_names[i] 
+        zno = self.zero_names[i]
+             
         #log.debug("ZeroNameCachedPlugin zno: " + zno)
         log.debug("ZeroNameCached: Resolve from : %s" % zno.bit_resolver)
-        if (not zno.site_zeroname) or (not zno.loaded):
-           zno.site_zeroname = self.need(zno.bit_resolver)
-           log.debug("ZeroNameCached: Load site site_zeroname : %s" % zno.site_zeroname)
+        zno.site_zeroname.join()
+        site_zeroname = None
+        if not zno.site_zeroname.ready():
+           zno.site_zeroname = Greenlet(self.fast_need, zno.bit_resolver)
+           log.debug("ZeroNameCached: Load site site_zeroname : %s" % zno.bit_resolver)
+           zno.site_zeroname.join()
+
+        site_zeroname = None
+        if zno.site_zeroname.ready():
+           site_zeroname = zno.site_zeroname
+           zno.site_zeroname = site_zeroname.get()
+        else:
+           self.zero_names[i] = zno
+           return
 
         zno.site_zeroname_modified = zno.site_zeroname.content_manager.contents.get("content.json", {}).get("modified", 0)
         log.debug("ZeroNameCached: test zno.db_domains_modified != zno.site_zeroname_modified ")
-        if (not zno.db_domains) or (zno.db_domains_modified != zno.site_zeroname_modified) or (not zno.loaded):
+        if (not zno.loaded) or (zno.db_domains_modified != zno.site_zeroname_modified):
             zno.site_zeroname.needFile("data/names.json", priority=10)
             log.debug("ZeroNameCached: needFile")
             s = time.time()
             try:
-                zno.db_domains = zno.site_zeroname.storage.loadJson("data/names.json")
+                zno.db_domains = self.filter_domains(zno.site_zeroname.storage.loadJson("data/names.json"))
                 zno.loaded = True
+                zno.db_domains_modified = zno.site_zeroname_modified
+                self.update_cache_file()
+                log.debug(
+                    "ZeroNameCached: Domain db with %s entries loaded in %.3fs (modification: %s -> %s)" %
+                   (len(zno.db_domains), time.time() - s, zno.db_domains_modified, zno.site_zeroname_modified)
+                )                 
             except Exception as err:
                 log.error("ZeroNameCached: Error loading names.json: %s" % err)
                 zno.loaded = False
 
-            log.debug(
-                "ZeroNameCached: Domain db with %s entries loaded in %.3fs (modification: %s -> %s)" %
-                (len(zno.db_domains), time.time() - s, zno.db_domains_modified, zno.site_zeroname_modified)
-            )
-            zno.db_domains_modified = zno.site_zeroname_modified
-            
+        zno.site_zeroname = site_zeroname
         self.zero_names[i] = zno
             
     # Return: True if the address is .bit domain
     # Use the cached funtion in order to have a entry point before the ZeroName plugin is called
     def isBitDomainCached(self, address):
         log.debug("ZeroNameCached domain to be resolved: " + address) 
-        isDomainZite = bool(re.match(r"(.*?)([A-Za-z0-9_-]+\.bit)$", address))
+        isDomainZite = bool(self.dcr.match(address))
         log.debug("ZeroNameCached: call isBitDomainCached boolean: " + str(isDomainZite))
         return isDomainZite
         
