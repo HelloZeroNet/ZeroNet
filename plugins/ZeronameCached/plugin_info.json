@@ -1,0 +1,5 @@
+{
+	"name": "ZeronameCached",
+	"description": "Suppport from multiple resolvers and use the cached functions resolveDomainCached in order to have a entry point before Zeroname plugin is called",
+	"default": "enabled"
+}
